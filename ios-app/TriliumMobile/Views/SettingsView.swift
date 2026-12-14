@@ -150,7 +150,8 @@ struct SettingsView: View {
                     Button("立即同步") {
                         Task { await sync.syncNow(reason: "设置页手动") }
                     }
-                    .disabled(sync.phase == .syncing)
+                    // ⚠️ 不再同步中禁用：单飞在 SyncEngine 里保证（正在跑会自动忽略），
+                    //    但「按钮灰着点不动」会被当成卡死 —— 用户明确反馈过找不到刷新入口。
                     Button("重置本地镜像", role: .destructive) {
                         Task { await sync.resetMirror() }
                     }

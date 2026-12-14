@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 根视图：未登录 → 登录页；已登录 → 主界面（列表优先，有道云风格）。
 /// 监听会话过期通知（服务端重启导致 token 失效），自动踢回登录页。
@@ -159,6 +160,7 @@ struct RootView: View {
 ///   这里原来还有个「文件夹」图标弹 TreeView sheet，和上面两个完全重叠，已删。
 struct MainView: View {
     @EnvironmentObject private var settings: AppSettings
+    @ObservedObject private var sync = SyncEngine.shared
     @State private var showSettings = false
     /// 首页抽屉（目录树）是否打开。状态放在这里是因为导航栏按钮由 NavigationView
     /// 渲染、层级高于 NoteListView 内容区 —— 抽屉打开时必须由这里把按钮收掉，
@@ -170,6 +172,19 @@ struct MainView: View {
             NoteListView(drawerOpen: $drawerOpen)
                 .toolbar {
                     ToolbarItemGroup(placement: .navigationBarTrailing) {
+                        // 双端同步：首页直接给一个「立即同步」入口（设置页里那个太深，
+                        // 实际使用中「同步卡住/图片不全」时用户第一反应就是找刷新按钮）。
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Task { await sync.syncNow(reason: "首页同步按钮") }
+                        } label: {
+                            syncIcon
+                        }
+                        .accessibilityLabel(sync.phase == .syncing ? "同步中" : "立即同步")
+                        .opacity(drawerOpen ? 0 : 1)
+                        .disabled(drawerOpen)
+                        .allowsHitTesting(!drawerOpen)
+                        .accessibilityHidden(drawerOpen)
                         Button { showSettings = true } label: {
                             Image(systemName: "gearshape")
                         }
@@ -199,6 +214,22 @@ struct MainView: View {
         .onReceive(NotificationCenter.default.publisher(for: .sessionExpired)) { _ in
             AppLogger.shared.log("MainView 收到会话过期：关闭所有面板")
             showSettings = false
+        }
+    }
+
+    /// 同步按钮图标：同步中转圈；离线/失败染成橙色（一眼看出来「该点一下」）
+    @ViewBuilder
+    private var syncIcon: some View {
+        switch sync.phase {
+        case .syncing:
+            ProgressView()
+                .progressViewStyle(.circular)
+                .scaleEffect(0.8)
+        case .offline, .failed:
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .foregroundColor(.orange)
+        case .idle:
+            Image(systemName: "arrow.triangle.2.circlepath")
         }
     }
 }

@@ -21,6 +21,131 @@ struct FindSignal: Equatable {
     let seq: Int
 }
 
+/// 正文图片协议：`trilium-img://image/<imageNoteId>`
+/// 原生代取（镜像优先、再走带 token 的 ETAPI），绕开 WebView 子资源不带鉴权、
+/// 以及 baseURL 还是「探测前那个地址」导致的正片全裂。
+enum NoteImageScheme {
+    static let name = "trilium-img"
+    static let imageHost = "image"
+}
+
+/// WKURLSchemeHandler：把正文 `<img src="api/images/...">` 转成本地协议后在这里落地。
+final class NoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
+    /// ⚠️ WKURLSchemeTask 被 stop 之后再回调 didReceive/didFinish 会**直接崩**（WebKit 断言的 ObjC 异常），
+    ///    所以每个请求挂一个带锁的小盒子，任何回调前先看它有没有被停。
+    private final class TaskBox {
+        let task: WKURLSchemeTask
+        private let lock = NSLock()
+        private var stopped = false
+        init(_ task: WKURLSchemeTask) { self.task = task }
+        func markStopped() { lock.lock(); stopped = true; lock.unlock() }
+        var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    }
+
+    private let boxLock = NSLock()
+    private var boxes: [ObjectIdentifier: TaskBox] = [:]
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url,
+              let id = url.path.split(separator: "/").first.map(String.init), !id.isEmpty else {
+            failNow(urlSchemeTask, message: "图片地址不合法")
+            return
+        }
+        let box = TaskBox(urlSchemeTask)
+        boxLock.lock(); boxes[ObjectIdentifier(urlSchemeTask as AnyObject)] = box; boxLock.unlock()
+
+        Task {
+            do {
+                let data = try await Self.imageData(id)
+                deliver(box, data: data)
+            } catch {
+                AppLogger.shared.log("正文图片加载失败[\(id)]：\(error.localizedDescription)")
+                fail(box, message: error.localizedDescription)
+            }
+        }
+    }
+
+    /// 镜像 → ETAPI；失败时先做一次地址自愈（主备互换）再重试一次。
+    /// ⚠️ 为什么必须自愈：本地优先之后，阅读页可能在 ServerProbe 跑完之前就渲染了，
+    ///    这时当前地址可能正是不通的那个（在家用公网 / 出门用内网），图就全裂。
+    private static func imageData(_ id: String) async throws -> Data {
+        if let cached = MirrorStore.shared.loadBlob(id), !cached.isEmpty { return cached }
+        do {
+            let data = try await ETAPIClient.shared.getContentData(id)
+            MirrorStore.shared.saveBlob(id, data: data)   // 永久缓存，下次离线可看
+            return data
+        } catch let first {
+            guard await ServerProbe.ensureReachable() else { throw first }
+            let data = try await ETAPIClient.shared.getContentData(id)
+            MirrorStore.shared.saveBlob(id, data: data)
+            return data
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        boxLock.lock()
+        boxes.removeValue(forKey: ObjectIdentifier(urlSchemeTask as AnyObject))?.markStopped()
+        boxLock.unlock()
+    }
+
+    // MARK: - 回调（一律回主线程）
+
+    private func deliver(_ box: TaskBox, data: Data) {
+        DispatchQueue.main.async {
+            guard !box.isStopped else { return }
+            self.discard(box)
+            guard let url = box.task.request.url else { return }
+            let resp = URLResponse(url: url,
+                                   mimeType: Self.mimeType(of: data),
+                                   expectedContentLength: data.count,
+                                   textEncodingName: nil)
+            box.task.didReceive(resp)
+            box.task.didReceive(data)
+            box.task.didFinish()
+        }
+    }
+
+    private func failNow(_ task: WKURLSchemeTask, message: String) {
+        let error = NSError(domain: "TriliumMobile.ImageScheme", code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: message])
+        DispatchQueue.main.async {
+            task.didFailWithError(error)   // 网页里的 error 监听会把它换成浅色占位块
+        }
+    }
+
+    /// 失败回调：先注销再判停，停了就什么都不做（否则 WebKit 断言直接崩）
+    private func fail(_ box: TaskBox, message: String) {
+        discard(box)
+        let error = NSError(domain: "TriliumMobile.ImageScheme", code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: message])
+        DispatchQueue.main.async {
+            guard !box.isStopped else { return }
+            box.task.didFailWithError(error)
+        }
+    }
+
+    private func discard(_ box: TaskBox) {
+        boxLock.lock()
+        boxes.removeValue(forKey: ObjectIdentifier(box.task as AnyObject))
+        boxLock.unlock()
+    }
+
+    /// 只按魔术字节判类型：图片笔记的 mime 在镜像里不一定有，文件名又已经被丢掉
+    static func mimeType(of data: Data) -> String {
+        let b = [UInt8](data.prefix(16))
+        if b.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "image/png" }
+        if b.starts(with: [0xFF, 0xD8, 0xFF]) { return "image/jpeg" }
+        if b.starts(with: [0x47, 0x49, 0x46, 0x38]) { return "image/gif" }
+        if b.starts(with: [0x42, 0x4D]) { return "image/bmp" }
+        if b.count >= 12, b.starts(with: [0x52, 0x49, 0x46, 0x46]),
+           Array(b[8..<12]) == [0x57, 0x45, 0x42, 0x50] { return "image/webp" }
+        if b.count >= 12, Array(b[4..<8]) == [0x66, 0x74, 0x79, 0x70] { return "image/heic" }
+        if let head = String(data: data.prefix(512), encoding: .utf8),
+           head.lowercased().contains("<svg") { return "image/svg+xml" }
+        return "application/octet-stream"
+    }
+}
+
 struct ContentWebView: UIViewRepresentable {
     let html: String
     var noteId: String = ""
@@ -59,6 +184,10 @@ struct ContentWebView: UIViewRepresentable {
         /// 不记的话，切一次字号整篇就跳回顶部，长文阅读体验很差。
         var reloadRestoreY: CGFloat?
         weak var webView: WKWebView?
+        /// 正文图片协议处理器（WKWebViewConfiguration 只持有弱引用，必须自己留住）
+        var imageHandler: NoteImageSchemeHandler?
+        /// 当前页面用的 baseURL：主备地址互换后要重载，否则链接/附件还指旧地址
+        var lastBase = ""
 
         init(noteId: String, onOpenNote: ((String) -> Void)?, onOutline: (([OutlineItem]) -> Void)?,
              onFindResult: ((Int, Int) -> Void)? = nil) {
@@ -299,6 +428,10 @@ struct ContentWebView: UIViewRepresentable {
         // 共享进程池：正文/编辑器/服务端页复用同一个 WebContent 进程，
         // 新建 WKWebView 的启动开销和内存都明显更低（以前每篇笔记都单开进程）
         cfg.processPool = FullWebView.sharedProcessPool
+        // 正文图片走本地协议（镜像优先 + 带 token 的 ETAPI 兜底）：必须在建 WebView 之前注册
+        let imageHandler = NoteImageSchemeHandler()
+        context.coordinator.imageHandler = imageHandler
+        cfg.setURLSchemeHandler(imageHandler, forURLScheme: NoteImageScheme.name)
         let ucc = cfg.userContentController
         ucc.add(context.coordinator, name: "imgsave")
         ucc.add(context.coordinator, name: "outline")
@@ -314,6 +447,7 @@ struct ContentWebView: UIViewRepresentable {
         wv.navigationDelegate = context.coordinator
         wv.scrollView.delegate = context.coordinator
         context.coordinator.lastHTML = html
+        context.coordinator.lastBase = AppSettings.shared.serverURL.absoluteString
         wv.loadHTMLString(html, baseURL: AppSettings.shared.serverURL)
         return wv
     }
@@ -339,6 +473,13 @@ struct ContentWebView: UIViewRepresentable {
             } else {
                 context.coordinator.runFind(sig, in: uiView)
             }
+        }
+        // 主备地址互换（ServerProbe）之后：页面里的相对链接/附件还指旧地址 → 必须重载一次。
+        // ⚠️ 图片不受影响（已走 trilium-img），但站内笔记链接、附件下载会指到废地址。
+        let base = AppSettings.shared.serverURL.absoluteString
+        if context.coordinator.lastBase != base {
+            context.coordinator.lastBase = base
+            context.coordinator.lastHTML = ""   // 逼下面按新 baseURL 重载
         }
         guard context.coordinator.lastHTML != html else { return }
         // 只有「已经完成首次排版」后才记位置：首屏那次加载要走正常的阅读进度恢复

@@ -267,6 +267,26 @@ enum NoteHTML {
         return codeEnhance + html
     }
 
+    /// 正文里的图片改走本地协议 `trilium-img://image/<imageNoteId>`，由原生代取。
+    ///
+    /// 为什么不交给 WKWebView 自己按相对路径拿（v1.9.2 实测「正文图全裂」的真凶）：
+    ///   1. `api/images/...` 是**相对**地址，要靠 baseURL = 当前服务器地址。双端同步之后
+    ///      正文是本地镜像秒开的，页面常常在地址探测（主备互换）之前就渲染完了，
+    ///      baseURL 指着不可达的那个地址 → 文字有（镜像来的），图片全裂；
+    ///   2. 网页子资源请求**不带 ETAPI token**，服务端一旦要求鉴权同样全裂；
+    ///   3. 断网时不可能有图，哪怕镜像里早就存过。
+    /// 改走原生之后：镜像里有就直接回，没有就用 ETAPI（带 token、用当前地址）拉一次并永久入镜像。
+    static func rewriteImageSources(_ html: String) -> String {
+        guard html.range(of: "api/images/", options: .caseInsensitive) != nil else { return html }
+        // src="api/images/<id>/<file>"、src="/api/images/..."、src="https://host/api/images/..."
+        // 三种写法都要吃掉，统一换成 trilium-img://image/<id>（只留 id，文件名由原生重新嗅探 MIME）
+        let pattern = "(?i)(src\\s*=\\s*[\"'])(?:https?://[^/\"']+)?/?(?:api/images/)([^/\"']+)[^\"']*([\"'])"
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return html }
+        let range = NSRange(location: 0, length: (html as NSString).length)
+        return re.stringByReplacingMatches(in: html, range: range,
+                                           withTemplate: "$1trilium-img://image/$2$3")
+    }
+
     /// fontScale：阅读页字号缩放（1.0 = 17px 标准）
     static func wrap(title: String, raw: String, noteType: String, fontScale: Double = 1.0) -> String {
         let fontSize = Int((17 * fontScale).rounded())
@@ -283,7 +303,7 @@ enum NoteHTML {
                 .replacingOccurrences(of: ">", with: "&gt;")
             bodyContent = "<pre>\(escaped)</pre>"
         } else {
-            bodyContent = raw
+            bodyContent = rewriteImageSources(raw)
         }
 
         // 只取开头几十个字符判类型：以前对整篇 raw 做 lowercased()，

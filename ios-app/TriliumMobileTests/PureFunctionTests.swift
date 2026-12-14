@@ -268,4 +268,39 @@ final class PureFunctionTests: XCTestCase {
         prot.isProtected = true
         XCTAssertTrue(prot.isProtected)
     }
+
+    // MARK: - 正文图片：相对地址 → 本地协议
+
+    /// 双端同步后正文是镜像秒开的，baseURL 可能是「探测前那个不可达地址」，
+    /// 图片必须由原生代取 —— 所以相对地址一律改写成 trilium-img://image/<id>。
+    func testRewriteRelativeImageSource() {
+        let html = #"<p>x</p><img src="api/images/AbC123/pic.png" alt="a">"#
+        let out = NoteHTML.rewriteImageSources(html)
+        XCTAssertTrue(out.contains(#"src="trilium-img://image/AbC123""#), out)
+        XCTAssertFalse(out.contains("api/images/"), out)
+    }
+
+    func testRewriteRootedAndAbsoluteImageSource() {
+        let rooted = #"<img src="/api/images/Img1/a.jpg">"#
+        XCTAssertTrue(NoteHTML.rewriteImageSources(rooted).contains("trilium-img://image/Img1"))
+        let absolute = #"<img src="https://nas.example:18190/api/images/Img2/b%20c.webp">"#
+        XCTAssertTrue(NoteHTML.rewriteImageSources(absolute).contains("trilium-img://image/Img2"))
+        // 单引号写法同样要吃掉
+        let single = "<img src='api/images/Img3/c.gif'>"
+        XCTAssertTrue(NoteHTML.rewriteImageSources(single).contains("trilium-img://image/Img3"))
+    }
+
+    func testRewriteLeavesOtherHTMLAlone() {
+        let html = "<p>没有图片</p><a href=\"api/notes/x\">链接</a>"
+        XCTAssertEqual(NoteHTML.rewriteImageSources(html), html)
+    }
+
+    /// 图片类型只能靠魔术字节判（文件名已被丢掉，镜像里也未必有 mime）
+    func testImageMimeSniffing() {
+        XCTAssertEqual(NoteImageSchemeHandler.mimeType(of: Data([0x89, 0x50, 0x4E, 0x47, 0x0D])), "image/png")
+        XCTAssertEqual(NoteImageSchemeHandler.mimeType(of: Data([0xFF, 0xD8, 0xFF, 0xE0])), "image/jpeg")
+        XCTAssertEqual(NoteImageSchemeHandler.mimeType(of: Data("GIF89a".utf8)), "image/gif")
+        XCTAssertEqual(NoteImageSchemeHandler.mimeType(of: Data("<svg xmlns=\"x\"></svg>".utf8)), "image/svg+xml")
+        XCTAssertEqual(NoteImageSchemeHandler.mimeType(of: Data([0x00, 0x01])), "application/octet-stream")
+    }
 }
