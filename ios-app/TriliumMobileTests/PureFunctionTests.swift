@@ -217,6 +217,24 @@ final class PureFunctionTests: XCTestCase {
         XCTAssertTrue(html.contains("__insertLink"))
     }
 
+    /// 编辑页的图片只能换「显示用」的 src，取值时必须原样换回去 ——
+    /// 否则保存会把 trilium-img:// 写回服务端，别的客户端全裂。
+    func testRichEditorMapsImagesWithoutPollutingSavedHTML() throws {
+        let html = RichTextEditorView.pageHTML(body: #"<img src="api/attachments/AbC/image/a.png">"#, fontScale: 1.0)
+        XCTAssertTrue(html.contains("data-trilium-src"), "缺少显示地址映射")
+        XCTAssertTrue(html.contains("function __mapImages"))
+        XCTAssertTrue(html.contains("trilium-img://"), "没有把图片指向本地协议")
+        // 取值函数里要有「换回原地址」这一步
+        let get = try XCTUnwrap(html.range(of: "function __getHTML()"))
+        let tail = String(html[get.lowerBound...])
+        let end = tail.range(of: "__IMG_RE") ?? tail.endIndex
+        XCTAssertTrue(String(tail[..<end]).contains("setAttribute('src', mapped[i].getAttribute('data-trilium-src'))"))
+        // 脚本标签仍然成对闭合
+        XCTAssertEqual(html.components(separatedBy: "<script").count, html.components(separatedBy: "</script>").count)
+        // 正文本身不改写：传入什么就是什么
+        XCTAssertTrue(html.contains(#"src="api/attachments/AbC/image/a.png""#))
+    }
+
     // MARK: - 双端同步：镜像条目
 
     /// 老版本写下的 index.json 可能只有 noteId + title —— 整表解不出来就等于镜像清零，

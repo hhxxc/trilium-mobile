@@ -48,6 +48,8 @@ struct RichTextWebView: UIViewRepresentable {
         let onDirty: () -> Void
         let onReady: () -> Void
         let onState: (Set<String>, String) -> Void
+        /// 正文图片协议处理器（WKWebViewConfiguration 只持有弱引用，必须自己留住）
+        var imageHandler: NoteImageSchemeHandler?
 
         init(onDirty: @escaping () -> Void, onReady: @escaping () -> Void,
              onState: @escaping (Set<String>, String) -> Void) {
@@ -82,6 +84,10 @@ struct RichTextWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.processPool = FullWebView.sharedProcessPool
+        // 正文图片走本地协议（与阅读页同一个处理器：镜像优先 + 带 token 的 ETAPI 兜底）
+        let imageHandler = NoteImageSchemeHandler()
+        context.coordinator.imageHandler = imageHandler
+        cfg.setURLSchemeHandler(imageHandler, forURLScheme: NoteImageScheme.name)
         let ucc = cfg.userContentController
         ucc.add(context.coordinator, name: "dirty")
         ucc.add(context.coordinator, name: "state")
@@ -669,8 +675,44 @@ struct RichTextEditorView: View {
           if (!e) return '';
           var text = (e.textContent || '').trim();
           if (!text && !e.querySelector('img,table,hr,pre')) return '';
-          return e.innerHTML;
+          // 图片的显示地址要原样换回去：编辑期间 src 被换成了本地协议（见 __mapImages），
+          // 直接 innerHTML 会把 trilium-img:// 写回服务端，别的客户端就全裂了。
+          var clone = e.cloneNode(true);
+          var mapped = clone.querySelectorAll('img[data-trilium-src]');
+          for (var i = 0; i < mapped.length; i++) {
+            mapped[i].setAttribute('src', mapped[i].getAttribute('data-trilium-src'));
+            mapped[i].removeAttribute('data-trilium-src');
+          }
+          return clone.innerHTML;
         }
+        // 正文图片：api/images、api/attachments 都是相对地址，网页子资源请求不带 token、
+        // baseURL 又可能是探测前的地址 → 编辑页里同样是裂的。阅读页是直接改写正文，
+        // 这里**不能**那么做（保存会把本地协议写回服务端），所以只换「显示用」的 src，
+        // 原地址存进 data-trilium-src，取值时再换回来（见 __getHTML）。
+        var __IMG_RE = /(?:^|\\/)api\\/(images|attachments)\\/([^\\/?#'"<>\\s]+)/i;
+        function __mapImages() {
+          var e = document.getElementById('editor');
+          if (!e) return;
+          var imgs = e.getElementsByTagName('img');
+          for (var i = 0; i < imgs.length; i++) {
+            var img = imgs[i];
+            if (img.getAttribute('data-trilium-src')) continue;
+            var raw = img.getAttribute('src') || '';
+            var m = __IMG_RE.exec(raw);
+            if (!m) continue;
+            var host = m[1].toLowerCase() === 'attachments' ? 'attachment' : 'image';
+            img.setAttribute('data-trilium-src', raw);
+            img.setAttribute('src', 'trilium-img://' + host + '/' + m[2]);
+          }
+        }
+        __mapImages();
+        (function () {
+          var e = document.getElementById('editor');
+          if (!e || !window.MutationObserver) return;
+          // 粘贴 / 撤销 / 输入进来的图片也要接管；已接管的会跳过，不会自己触发自己
+          new MutationObserver(function () { __mapImages(); })
+            .observe(e, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+        })();
         function __focusEnd() {
           var e = document.getElementById('editor');
           if (!e) return;
