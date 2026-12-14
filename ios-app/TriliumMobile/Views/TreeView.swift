@@ -44,6 +44,11 @@ struct TreeView: View {
             TreeChildCache.clear()
             Task { await loadRoot() }
         }
+        // 后台同步完成 → 镜像里的目录结构可能变了，用本地数据重画（不打网络）
+        .onReceive(NotificationCenter.default.publisher(for: MirrorStore.changed)) { _ in
+            TreeChildCache.clear()
+            Task { await loadRoot() }
+        }
     }
 
     @ViewBuilder
@@ -87,6 +92,14 @@ struct TreeView: View {
     }
 
     private func loadRoot() async {
+        // 双端同步：本地镜像里有 root 的子级就直接用（秒开、断网可看）
+        if let local = MirrorStore.shared.children(of: "root") {
+            rootChildren = local
+            TreeChildCache.set("root", local)
+            loading = false
+            errorMsg = ""
+            return
+        }
         // 命中缓存直接秒开（抽屉/目录页来回切不再转圈）
         if let cached = TreeChildCache.get("root") {
             rootChildren = cached
@@ -331,6 +344,12 @@ struct TreeNodeView: View {
     }
 
     private func loadChildren() async {
+        // 双端同步：本地镜像优先（子级顺序来自服务端给的 childNoteIds，本地原样保留）
+        if let local = MirrorStore.shared.children(of: note.noteId) {
+            children = local
+            TreeChildCache.set(note.noteId, local)
+            return
+        }
         if let cached = TreeChildCache.get(note.noteId) {
             children = cached
             return

@@ -141,6 +141,46 @@ struct Branch: Codable {
     let parentNoteId: String?
 }
 
+/// ETAPI `GET /etapi/notes/history` 的一条变更记录（v0.106）。
+/// ⚠️ 服务端返回的是**下划线混排**的字段名（current_isDeleted / current_title …），
+///    Swift 的默认键名策略不认，必须显式 CodingKeys，否则整条解不出来。
+struct RecentChange: Codable {
+    let noteId: String
+    let title: String?
+    let currentTitle: String?
+    let currentIsDeleted: Bool
+    let currentDeleteId: String?
+    let currentIsProtected: Bool?
+    let utcDate: String?
+    let date: String?
+    let canBeUndeleted: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case noteId
+        case title
+        case currentTitle = "current_title"
+        case currentIsDeleted = "current_isDeleted"
+        case currentDeleteId = "current_deleteId"
+        case currentIsProtected = "current_isProtected"
+        case utcDate
+        case date
+        case canBeUndeleted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        noteId = try c.decode(String.self, forKey: .noteId)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        currentTitle = try c.decodeIfPresent(String.self, forKey: .currentTitle)
+        currentIsDeleted = try c.decodeIfPresent(Bool.self, forKey: .currentIsDeleted) ?? false
+        currentDeleteId = try c.decodeIfPresent(String.self, forKey: .currentDeleteId)
+        currentIsProtected = try c.decodeIfPresent(Bool.self, forKey: .currentIsProtected)
+        utcDate = try c.decodeIfPresent(String.self, forKey: .utcDate)
+        date = try c.decodeIfPresent(String.self, forKey: .date)
+        canBeUndeleted = try c.decodeIfPresent(Bool.self, forKey: .canBeUndeleted)
+    }
+}
+
 /// ETAPI app-info 响应
 struct AppInfo: Codable {
     let appVersion: String?

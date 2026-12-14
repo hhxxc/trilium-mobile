@@ -112,6 +112,39 @@ final class PureFunctionTests: XCTestCase {
         XCTAssertEqual(ContentWebView.Coordinator.jsLiteral(""), "\"\"")
     }
 
+    /// 回归：旧实现用 JSONSerialization.data(withJSONObject: String) —— 顶层非数组/字典会抛
+    /// **ObjC 异常**（try? 接不住）→ 一点查找条就闪退。纯手写转义必须覆盖这些字符。
+    func testJSLiteralEscapesControlAndLineSeparators() {
+        // 控制字符 \u0001 / \u001f
+        XCTAssertEqual(ContentWebView.Coordinator.jsLiteral("\u{01}"), "\"\\u0001\"")
+        XCTAssertEqual(ContentWebView.Coordinator.jsLiteral("\u{1f}"), "\"\\u001f\"")
+        // U+2028 / U+2029 在 JS 里是行终止符，不转义会把字面量截断
+        XCTAssertEqual(ContentWebView.Coordinator.jsLiteral("\u{2028}"), "\"\\u2028\"")
+        XCTAssertEqual(ContentWebView.Coordinator.jsLiteral("\u{2029}"), "\"\\u2029\"")
+        // 中文/emoji 原样保留（不能被转义成 \uXXXX）
+        XCTAssertEqual(ContentWebView.Coordinator.jsLiteral("笔记😀"), "\"笔记😀\"")
+    }
+
+    /// 生成出来的字面量必须是**成对闭合**的（引号数为偶数），否则整段 JS 语法错误
+    func testJSLiteralQuotesBalanced() {
+        for s in ["", "a\"b", "a\\b", "\n\r\t", "\u{2028}", "x\u{01}y", "中文\"引号"] {
+            let lit = ContentWebView.Coordinator.jsLiteral(s)
+            XCTAssertTrue(lit.hasPrefix("\"") && lit.hasSuffix("\""), "字面量必须以引号包裹：\(s)")
+            // 去掉首尾引号后，内部不应再出现未转义的裸引号
+            let inner = String(lit.dropFirst().dropLast())
+            var i = inner.startIndex
+            while i < inner.endIndex {
+                if inner[i] == "\\" {
+                    i = inner.index(after: i)
+                    if i < inner.endIndex { i = inner.index(after: i) }
+                    continue
+                }
+                XCTAssertNotEqual(inner[i], "\"", "字面量内部出现未转义引号：\(s)")
+                i = inner.index(after: i)
+            }
+        }
+    }
+
     func testIntPairParsing() {
         XCTAssertEqual(ContentWebView.Coordinator.intPair([1, 12] as [Any]).1, 12)
         XCTAssertEqual(ContentWebView.Coordinator.intPair([NSNumber(value: 3), NSNumber(value: 7)]).0, 3)
@@ -182,5 +215,57 @@ final class PureFunctionTests: XCTestCase {
         XCTAssertTrue(html.contains("messageHandlers.dirty"))
         XCTAssertTrue(html.contains("__getHTML"))
         XCTAssertTrue(html.contains("__insertLink"))
+    }
+
+    // MARK: - 双端同步：镜像条目
+
+    /// 老版本写下的 index.json 可能只有 noteId + title —— 整表解不出来就等于镜像清零，
+    /// 所以解码必须容错（缺字段给默认值）。
+    func testMirrorNoteDecodesTolerantly() throws {
+        let json = #"{"abc123": {"noteId": "abc123", "title": "旧笔记"}}"#
+        let data = json.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode([String: MirrorNote].self, from: data)
+        let m = try XCTUnwrap(decoded["abc123"])
+        XCTAssertEqual(m.title, "旧笔记")
+        XCTAssertEqual(m.type, "text")
+        XCTAssertFalse(m.isDeleted)
+        XCTAssertNil(m.contentStamp)
+        XCTAssertTrue(m.childNoteIds.isEmpty)
+    }
+
+    /// contentStamp 是「本地正文对应哪个服务端版本」的账，绝不能被元数据覆盖
+    /// （覆盖了会误判「正文已最新」，永远不重拉）。
+    func testApplyMetadataKeepsContentStamp() {
+        var m = MirrorNote(placeholder: "n1")
+        m.contentStamp = "2026-01-01 00:00:00.000Z"
+        let n = Note(noteId: "n1", title: "新标题", type: "text", mime: nil,
+                     isProtected: nil, isArchived: nil, blobId: nil,
+                     childNoteIds: ["c1"], parentNoteIds: ["p1"],
+                     parentBranchIds: nil, childBranchIds: nil, attributes: nil,
+                     dateCreated: nil, dateModified: nil, utcDateCreated: nil,
+                     utcDateModified: "2026-02-02 00:00:00.000Z")
+        XCTAssertTrue(m.applyMetadata(n))
+        XCTAssertEqual(m.title, "新标题")
+        XCTAssertEqual(m.contentStamp, "2026-01-01 00:00:00.000Z")
+        // 同样数据再应用一次 → 没有变化（不惊动 UI、不重发通知）
+        XCTAssertFalse(m.applyMetadata(n))
+    }
+
+    /// 需要镜像正文的判定：文本类、非加密、戳落后于服务端
+    func testMirrorNoteContentKind() {
+        var m = MirrorNote(placeholder: "n2")
+        m.type = "text"
+        m.utcDateModified = "2026-02-02 00:00:00.000Z"
+        XCTAssertTrue(m.isTextContent)
+        XCTAssertNotEqual(m.contentStamp, m.versionStamp)   // 没镜像过 → 需要拉
+
+        var img = MirrorNote(placeholder: "n3")
+        img.type = "image"
+        XCTAssertFalse(img.isTextContent)                    // 图片按需下载，不进正文镜像
+
+        var prot = MirrorNote(placeholder: "n4")
+        prot.type = "text"
+        prot.isProtected = true
+        XCTAssertTrue(prot.isProtected)
     }
 }

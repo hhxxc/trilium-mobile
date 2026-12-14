@@ -151,6 +151,8 @@ struct NoteDetailView: View {
     }
 
     private func sendFindSignal(_ action: FindAction) {
+        // 面包屑：万一还崩，下次启动日志能直接说出死在「页内查找的哪一步」
+        CrashBreadcrumb.markStage("页内查找信号 \(action)")
         findSeq += 1
         findSignal = FindSignal(action: action, seq: findSeq)
     }
@@ -164,6 +166,7 @@ struct NoteDetailView: View {
     }
 
     private func toggleFind() {
+        CrashBreadcrumb.markStage("点开页内查找（放大镜）")
         if showFind {
             closeFind()
         } else {
@@ -693,17 +696,17 @@ struct NoteDetailView: View {
     private func load(force: Bool = false) async {
         if !force { loading = true }
 
-        // 1. 缓存先上屏
+        // 1. 缓存先上屏（NoteCache 是「看过才存」的缓存；MirrorStore 是全量镜像 —— 两边都试）
         var servedFromCache = false
         if !force {
             switch note.type {
             case "image":
-                if let cached = NoteCache.shared.loadBlob(note.noteId) {
+                if let cached = NoteCache.shared.loadBlob(note.noteId) ?? MirrorStore.shared.loadBlob(note.noteId) {
                     imageData = cached
                     servedFromCache = true
                 }
             case "text", "code", "render", "mermaid":
-                if let cached = NoteCache.shared.loadContent(note.noteId) {
+                if let cached = NoteCache.shared.loadContent(note.noteId) ?? MirrorStore.shared.loadContent(note.noteId) {
                     textContent = cached
                     servedFromCache = true
                 }
@@ -760,14 +763,17 @@ struct NoteDetailView: View {
                 let data = try await ETAPIClient.shared.getContentData(note.noteId)
                 imageData = data
                 NoteCache.shared.saveBlob(note.noteId, data: data, stamp: stamp)
+                MirrorStore.shared.saveBlob(note.noteId, data: data)   // 镜像库永久留一份
             case "text", "code", "render", "mermaid":
                 let raw = try await ETAPIClient.shared.getContent(note.noteId)
                 let changed = textContent != raw
                 if changed || renderedHTML.isEmpty {
                     textContent = raw
                     NoteCache.shared.saveContent(note.noteId, text: raw, stamp: stamp)
+                    MirrorStore.shared.saveContent(note.noteId, text: raw, stamp: stamp)
                 } else if let s = stamp, !s.isEmpty {
                     NoteCache.shared.saveStamp(note.noteId, stamp: s)   // 内容没变也补记戳
+                    MirrorStore.shared.saveContent(note.noteId, text: raw, stamp: s)
                 }
                 if changed || renderedHTML.isEmpty || titleChanged {
                     rebuildRenderedHTML()
@@ -934,6 +940,8 @@ struct NativeEditorView: View {
         }
         // 无论在线离线都更新本地缓存并关闭（离线队列保证最终一致）
         NoteCache.shared.saveContent(note.noteId, text: content)
+        // 镜像库同步写一份（不传 stamp = 保持旧戳，下次同步会发现戳对不上而重新校正）
+        MirrorStore.shared.saveContent(note.noteId, text: content, stamp: nil)
         if t {
             NotificationCenter.default.post(name: .noteMetaChanged, object: nil)
         }

@@ -455,6 +455,50 @@ struct ETAPIClient {
         return try decodeNotes(data, context: "最近列表(\(limit))")
     }
 
+    /// 增量同步用：按**服务端版本戳**倒序取最近改过的笔记。
+    /// ⚠️ 用 utcDateModified 而不是 dateModified：后者是本地时区字符串，
+    ///    跨端比对/排序会错位（与 Note.versionStamp 同一口径）。
+    /// ⚠️ includeArchivedNotes=true：归档笔记默认被搜索忽略，但它们是用户内容，
+    ///    全量镜像不能漏。
+    func recentModified(limit: Int = 200) async throws -> [Note] {
+        var q = [URLQueryItem(name: "search", value: Self.matchAll)]
+        q.append(URLQueryItem(name: "includeArchivedNotes", value: "true"))
+        q.append(URLQueryItem(name: "orderBy", value: "utcDateModified"))
+        q.append(URLQueryItem(name: "orderDirection", value: "desc"))
+        q.append(URLQueryItem(name: "limit", value: String(limit)))
+        let data = try await rawRetrying("/etapi/notes", query: q)
+        return try decodeNotes(data, context: "增量同步(最近修改 \(limit))")
+    }
+
+    /// 全量元数据（首次镜像 / 每日对账用）。
+    /// ⚠️ ETAPI 没有 offset 分页，只能一次拉一大片；limit 给足（默认 5000）。
+    ///    调用方必须检查返回条数是否 == limit：等于就说明**被截断**了，
+    ///    此时绝不能拿它做「服务端已不存在」的清理判断（会误删）。
+    func allNotes(limit: Int = 5000) async throws -> [Note] {
+        var q = [URLQueryItem(name: "search", value: Self.matchAll)]
+        q.append(URLQueryItem(name: "includeArchivedNotes", value: "true"))
+        q.append(URLQueryItem(name: "limit", value: String(limit)))
+        let data = try await rawRetrying("/etapi/notes", query: q)
+        return try decodeNotes(data, context: "全量元数据(\(limit))")
+    }
+
+    /// 变更历史（v0.106 新增）：创建/修改/**删除**事件。
+    /// 这是 ETAPI 里唯一能看见「已删除笔记」的通道 —— 搜索接口永远不返回已删除笔记，
+    /// 语法里也没有 isDeleted 可查（服务端属性白名单里没有它）。
+    /// ⚠️ 服务端写死 `ORDER BY utcDate DESC LIMIT 500`，没有游标、没有 offset；
+    ///    所以它只适合「最近删除检测」，漏网的靠每日全量对账兜底。
+    func noteHistory() async throws -> [RecentChange] {
+        let data = try await rawRetrying("/etapi/notes/history")
+        do {
+            let list = try JSONDecoder().decode([RecentChange].self, from: data)
+            AppLogger.shared.log("变更历史：\(list.count) 条，其中已删除 \(list.filter { $0.currentIsDeleted }.count) 条")
+            return list
+        } catch {
+            AppLogger.shared.log("❌ 变更历史解析失败 bytes=\(data.count) 形状=\(shape(of: data))")
+            throw APIError.decodeFailed(context: "变更历史")
+        }
+    }
+
     /// 子树下的直接子笔记（树的展开用）。
     /// ⚠️ 不要用 GET /etapi/notes?search + ancestorNoteId/ancestorDepth 做这事：
     ///   实测 ancestorDepth=eq1 不生效（返回全部后代而非直接子级），再并发补全详情

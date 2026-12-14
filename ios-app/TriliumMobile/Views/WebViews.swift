@@ -100,10 +100,39 @@ struct ContentWebView: UIViewRepresentable {
             webView.evaluateJavaScript(js) { r, _ in done(r) }
         }
 
-        /// 字符串 → JS 字符串字面量（含引号）：关键词里有引号/反斜杠/换行也不会破坏脚本
+        /// 字符串 → JS 字符串字面量（含引号）：关键词里有引号/反斜杠/换行也不会破坏脚本。
+        ///
+        /// ⚠️⚠️ 绝对不能用 `JSONSerialization.data(withJSONObject: s)` —— 它要求顶层对象
+        ///    必须是 NSArray / NSDictionary，传 String 会抛 **ObjC 异常**
+        ///    （"Invalid top-level type in JSON write"）。Swift 的 `try?` 接不住 ObjC 异常，
+        ///    结果就是**一点查找条打字就闪退**（v1.9.0 页内查找上线后的真凶）。
+        ///    注意对比：RichTextEditorView 插入链接用的是 `JSONEncoder().encode(url)`，
+        ///    JSONEncoder 支持顶层片段，所以那条路没炸 —— 同一个需求两种写法，一处崩一处不崩。
+        ///    这里改成纯手写转义，行为确定、可单测、零异常风险。
         static func jsLiteral(_ s: String) -> String {
-            guard let d = try? JSONSerialization.data(withJSONObject: s),
-                  let out = String(data: d, encoding: .utf8) else { return "\"\"" }
+            var out = "\""
+            out.reserveCapacity(s.count + 8)
+            for scalar in s.unicodeScalars {
+                switch scalar {
+                case "\"":  out += "\\\""
+                case "\\":  out += "\\\\"
+                case "\n":  out += "\\n"
+                case "\r":  out += "\\r"
+                case "\t":  out += "\\t"
+                // U+2028 / U+2029 在 JS 里算行终止符，不转义会把字面量截断
+                case "\u{2028}": out += "\\u2028"
+                case "\u{2029}": out += "\\u2029"
+                default:
+                    if scalar.value < 0x20 {
+                        // 手写 \u00XX（不用 String(format:)：本文件不保证 import Foundation）
+                        let hex = String(scalar.value, radix: 16, uppercase: false)
+                        out += "\\u" + String(repeating: "0", count: max(0, 4 - hex.count)) + hex
+                    } else {
+                        out.unicodeScalars.append(scalar)
+                    }
+                }
+            }
+            out += "\""
             return out
         }
 

@@ -5,6 +5,7 @@ import UIKit
 struct SettingsView: View {
     @EnvironmentObject private var settings: AppSettings
     @ObservedObject private var updater = UpdateCenter.shared
+    @ObservedObject private var sync = SyncEngine.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var serverVersion = ""
@@ -125,6 +126,36 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("双端同步") {
+                    HStack {
+                        Text("状态")
+                        Spacer()
+                        Text(syncStatusText)
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("本地镜像")
+                        Spacer()
+                        Text("笔记 \(sync.mirroredCount) 条 · 正文 \(sync.contentMirroredCount) 篇")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    if !sync.progress.isEmpty {
+                        HStack {
+                            Text(sync.progress)
+                                .font(.footnote).foregroundColor(.secondary)
+                            Spacer()
+                            ProgressView()
+                        }
+                    }
+                    Button("立即同步") {
+                        Task { await sync.syncNow(reason: "设置页手动") }
+                    }
+                    .disabled(sync.phase == .syncing)
+                    Button("重置本地镜像", role: .destructive) {
+                        Task { await sync.resetMirror() }
+                    }
+                }
+
                 Section("离线缓存") {
                     HStack {
                         Text("缓存大小")
@@ -189,6 +220,22 @@ struct SettingsView: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    /// 双端同步状态文案
+    private var syncStatusText: String {
+        switch sync.phase {
+        case .idle:
+            if let t = sync.lastSyncedAt {
+                let f = DateFormatter()
+                f.dateFormat = "HH:mm:ss"
+                return "已同步（\(f.string(from: t))）"
+            }
+            return "尚未同步"
+        case .syncing: return "同步中…"
+        case .offline: return "离线（本地可读可写，联网后自动同步）"
+        case .failed(let msg): return msg
+        }
     }
 
     /// 更新区的右侧摘要（下载中显示百分比，就绪显示待安装）

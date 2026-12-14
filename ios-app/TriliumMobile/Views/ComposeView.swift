@@ -354,8 +354,16 @@ struct ComposeView: View {
                 } else {
                     parentId = try await ETAPIClient.shared.ensureInbox()
                 }
-                _ = try await ETAPIClient.shared.createNote(
+                let created = try await ETAPIClient.shared.createNote(
                     parentNoteId: parentId, title: t, content: content, type: noteType)
+                // 镜像库立刻收下这条 + 刷新父节点的 childNoteIds：
+                // 本地优先意味着「新建完马上能在列表/目录看到」，不用等下一次后台同步
+                MirrorStore.shared.upsert([created.note])
+                MirrorStore.shared.saveContent(created.note.noteId, text: content,
+                                               stamp: created.note.versionStamp)
+                if let parent = try? await ETAPIClient.shared.getNote(parentId) {
+                    MirrorStore.shared.upsert([parent], notify: false)
+                }
                 errorMsg = ""
             } catch {
                 // 断网/失败：入离线队列（**正文和类型一起入队**，回来补交时建的是完整笔记，

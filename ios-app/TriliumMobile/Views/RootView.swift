@@ -39,6 +39,10 @@ struct RootView: View {
             settings.logout()
         }
         .task {
+            // 双端同步：先把本地镜像读起来（第一帧就有数据），再后台静默同步
+            if settings.isLoggedIn {
+                SyncEngine.shared.bootstrap()
+            }
             // 连接自愈放后台（换网/证书恢复时主备地址自动互换）
             if settings.isLoggedIn {
                 Task { @MainActor in await ServerProbe.ensureReachable() }
@@ -59,12 +63,17 @@ struct RootView: View {
             if phase == .background {
                 CrashBreadcrumb.markBackground()
                 AppLogger.shared.flush()   // 日志落盘（平时是合并写，防拖慢主线程）
+                SyncEngine.shared.flushToDisk()   // 镜像索引落盘（别丢最后一批元数据）
             }
             if phase == .background {
                 if settings.lockEnabled { isLocked = true }
             } else if phase == .active {
                 if settings.lockEnabled, isLocked { authenticate() }
                 Task { await NoteCache.shared.flushPendingOps() }
+                // 回前台：后台再同步一次（内部单飞，正在同步会自动忽略）
+                if settings.isLoggedIn {
+                    Task { await SyncEngine.shared.syncNow(reason: "回前台") }
+                }
                 // 回前台补一次连接自愈（换网/证书恢复都能自动切回）
                 if settings.isLoggedIn {
                     Task { await ServerProbe.ensureReachable() }

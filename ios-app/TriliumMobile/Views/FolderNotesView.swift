@@ -210,6 +210,15 @@ struct FolderNotesView: View {
     private func load() async {
         loading = true
         errorMsg = nil
+        // 双端同步：本地镜像里有这个目录的子级就直接用（秒开、断网可看）
+        if let local = MirrorStore.shared.children(of: folder.noteId) {
+            notes = local.sorted { a, b in
+                if a.isContainer != b.isContainer { return a.isContainer }
+                return (a.modifiedDate ?? .distantPast) > (b.modifiedDate ?? .distantPast)
+            }
+            loading = false
+            return
+        }
         do {
             let kids = try await ETAPIClient.shared.childNotes(of: folder.noteId)
             notes = kids.sorted { a, b in
@@ -314,6 +323,7 @@ struct FolderNotesView: View {
             AppLogger.shared.log("删除已入离线队列: \(note.title)")
         }
         NoteCache.shared.remove(note.noteId)
+        MirrorStore.shared.markDeleted([note.noteId])   // 镜像库同步打墓碑
         notes.removeAll { $0.noteId == note.noteId }
         TreeChildCache.clear()
         noteToDelete = nil

@@ -221,7 +221,11 @@ struct NoteListView: View {
         }
         .refreshable { await reload() }
         .onAppear {
-            searchHistory = UserDefaults.standard.stringArray(forKey: searchHistoryKey) ?? []
+            // ⚠️ 必须去重：空态里 `ForEach(searchHistory, id: \.self)` 遇到重复词条
+            //    会直接触发 SwiftUI 的 Duplicate ID 崩溃（历史数据/异常写入都可能带重复）
+            let raw = UserDefaults.standard.stringArray(forKey: searchHistoryKey) ?? []
+            var seen = Set<String>()
+            searchHistory = raw.filter { seen.insert($0).inserted }
             refreshPendingBadge()
         }
         // 搜索框在导航栏里（层级高于遮罩，压不住）：抽屉开着时一旦开始输入就顺手收回，
@@ -238,6 +242,10 @@ struct NoteListView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NoteCache.conflictDetected)) { _ in
             refreshPendingBadge()
+        }
+        // 后台同步完成（镜像变了）：用本地数据重刷，不打网络
+        .onReceive(NotificationCenter.default.publisher(for: MirrorStore.changed)) { _ in
+            Task { await applyMirror() }
         }
         // 编辑器改了标题：就地刷新列表，返回时看到的不是旧标题
         .onReceive(NotificationCenter.default.publisher(for: .noteMetaChanged)) { _ in
@@ -793,6 +801,47 @@ struct NoteListView: View {
 
     // MARK: - 数据
 
+    /// 本地镜像取列表（双端同步的「本地优先」）。
+    /// 返回 nil = 镜像里还没有可用数据（首次启动、镜像未建好）→ 调用方回退网络。
+    private func localList() async -> [Note]? {
+        let q = searchQuery.trimmingCharacters(in: .whitespaces)
+        let store = MirrorStore.shared
+        if q.isEmpty {
+            switch browseMode {
+            case .recent:
+                let r = store.recent(limit: recentLimit)
+                return r.isEmpty ? nil : r
+            case .favorites:
+                let r = store.bookmarked(limit: recentLimit)
+                return r.isEmpty ? nil : r
+            case .tree:
+                return nil   // 目录页由 TreeView 自己负责
+            }
+        }
+        // 本地全文搜索（标题 + 正文），断网也能搜
+        var hits = await store.search(q, limit: searchLimit)
+        if searchTitleOnly {
+            hits = hits.filter { $0.title.localizedCaseInsensitiveContains(q) }
+        }
+        if searchByModified {
+            hits.sort { ($0.modifiedDate ?? .distantPast) > ($1.modifiedDate ?? .distantPast) }
+        }
+        // 本地没搜到才回退服务端（可能是刚在别端建的、还没同步下来）
+        return hits.isEmpty ? nil : hits
+    }
+
+    /// 镜像变了（后台同步完成）→ 用本地数据重刷当前列表，不打网络。
+    private func applyMirror() async {
+        guard browseMode != .tree else { return }
+        guard let local = await localList() else { return }
+        let key = loadKey
+        notes = local
+        listCache[key] = local
+        listCacheTime[key] = Date()
+        errorMsg = ""
+        loading = false
+    }
+
     private func load(force: Bool = false) async {
         let key = loadKey
         let q = searchQuery.trimmingCharacters(in: .whitespaces) // 提到 do 外：catch 里也要用它记日志
@@ -801,6 +850,21 @@ struct NoteListView: View {
         //    而这 30 条根本没人用 —— 纯浪费一次往返。
         if q.isEmpty && browseMode == .tree {
             loading = false
+            return
+        }
+        // 双端同步：本地镜像优先 —— 打开即有，不等云端。
+        // 下拉刷新 = 后台跑一次同步（不 await：同步完会广播 MirrorStore.changed，
+        // 列表收到后自动用新数据重刷），本地数据先立刻铺上。
+        if force {
+            Task { await SyncEngine.shared.syncNow(reason: "手动刷新") }
+        }
+        if let local = await localList() {
+            notes = local
+            listCache[key] = local
+            listCacheTime[key] = Date()
+            loading = false
+            errorMsg = ""
+            if !q.isEmpty { recordSearch(q) }
             return
         }
         // 缓存命中：直接渲染，不进 loading —— 切 tab 应该是「秒切」，
@@ -972,6 +1036,8 @@ struct NoteListView: View {
             AppLogger.shared.log("删除已入离线队列: \(note.title)")
         }
         NoteCache.shared.remove(note.noteId)
+        // 镜像库同步打墓碑（否则本地列表里它还在，下次同步才发现）
+        MirrorStore.shared.markDeleted([note.noteId])
         notes.removeAll { $0.noteId == note.noteId }
         // 目录树少了一条 → 子级缓存作废
         TreeChildCache.clear()
