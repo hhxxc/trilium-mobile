@@ -227,7 +227,7 @@ final class PureFunctionTests: XCTestCase {
         // 取值函数里要有「换回原地址」这一步
         let get = try XCTUnwrap(html.range(of: "function __getHTML()"))
         let tail = String(html[get.lowerBound...])
-        let end = tail.range(of: "__IMG_RE") ?? tail.endIndex
+        let end = tail.range(of: "__IMG_RE")?.lowerBound ?? tail.endIndex
         XCTAssertTrue(String(tail[..<end]).contains("setAttribute('src', mapped[i].getAttribute('data-trilium-src'))"))
         // 脚本标签仍然成对闭合
         XCTAssertEqual(html.components(separatedBy: "<script").count, html.components(separatedBy: "</script>").count)
