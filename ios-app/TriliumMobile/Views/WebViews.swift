@@ -27,6 +27,8 @@ struct FindSignal: Equatable {
 enum NoteImageScheme {
     static let name = "trilium-img"
     static let imageHost = "image"
+    /// 附件内嵌图（为知等导入的笔记都是这种）：`api/attachments/<id>/image/...`
+    static let attachmentHost = "attachment"
 }
 
 /// WKURLSchemeHandler：把正文 `<img src="api/images/...">` 转成本地协议后在这里落地。
@@ -51,12 +53,15 @@ final class NoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
             failNow(urlSchemeTask, message: "图片地址不合法")
             return
         }
+        let isAttachment = (url.host?.lowercased() == NoteImageScheme.attachmentHost)
+        // 附件 id 和笔记 id 是两套命名空间，镜像里的 key 必须分开，免得撞车
+        let key = (isAttachment ? "att:" : "note:") + id
         let box = TaskBox(urlSchemeTask)
         boxLock.lock(); boxes[ObjectIdentifier(urlSchemeTask as AnyObject)] = box; boxLock.unlock()
 
         Task {
             do {
-                let data = try await Self.imageData(id)
+                let data = try await Self.imageData(id, key: key, isAttachment: isAttachment)
                 deliver(box, data: data)
             } catch {
                 AppLogger.shared.log("正文图片加载失败[\(id)]：\(error.localizedDescription)")
@@ -68,16 +73,20 @@ final class NoteImageSchemeHandler: NSObject, WKURLSchemeHandler {
     /// 镜像 → ETAPI；失败时先做一次地址自愈（主备互换）再重试一次。
     /// ⚠️ 为什么必须自愈：本地优先之后，阅读页可能在 ServerProbe 跑完之前就渲染了，
     ///    这时当前地址可能正是不通的那个（在家用公网 / 出门用内网），图就全裂。
-    private static func imageData(_ id: String) async throws -> Data {
-        if let cached = MirrorStore.shared.loadBlob(id), !cached.isEmpty { return cached }
+    private static func imageData(_ id: String, key: String, isAttachment: Bool) async throws -> Data {
+        if let cached = MirrorStore.shared.loadBlob(key), !cached.isEmpty { return cached }
+        let fetch: () async throws -> Data = {
+            if isAttachment { return try await ETAPIClient.shared.getAttachmentContent(id) }
+            return try await ETAPIClient.shared.getContentData(id)
+        }
         do {
-            let data = try await ETAPIClient.shared.getContentData(id)
-            MirrorStore.shared.saveBlob(id, data: data)   // 永久缓存，下次离线可看
+            let data = try await fetch()
+            MirrorStore.shared.saveBlob(key, data: data)   // 永久缓存，下次离线可看
             return data
         } catch let first {
             guard await ServerProbe.ensureReachable() else { throw first }
-            let data = try await ETAPIClient.shared.getContentData(id)
-            MirrorStore.shared.saveBlob(id, data: data)
+            let data = try await fetch()
+            MirrorStore.shared.saveBlob(key, data: data)
             return data
         }
     }

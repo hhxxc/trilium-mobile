@@ -290,6 +290,23 @@ final class PureFunctionTests: XCTestCase {
         XCTAssertTrue(NoteHTML.rewriteImageSources(single).contains("trilium-img://image/Img3"))
     }
 
+    /// 为知笔记导入的笔记用的是附件内嵌图（api/attachments/<id>/image/...），
+    /// 第一版只认 api/images/ → 用户实测图照样裂。两种必须都认，且 host 要分开。
+    func testRewriteAttachmentImageSource() {
+        let html = #"<img style="aspect-ratio:1471/1407;" src="api/attachments/bffO3tp2WzZB/image/%E5%9B%BE%E7%89%87.png" width="1471">"#
+        let out = NoteHTML.rewriteImageSources(html)
+        XCTAssertTrue(out.contains(#"src="trilium-img://attachment/bffO3tp2WzZB""#), out)
+        XCTAssertTrue(out.contains(#"width="1471""#))          // 其它属性不能被吃掉
+        XCTAssertFalse(out.contains("api/attachments/"))
+        // 一篇里两种混排：各归各的 host
+        let mixed = #"<img src="api/images/N1/a.png"><img src="/api/attachments/A2/image/b.png">"#
+        let m = NoteHTML.rewriteImageSources(mixed)
+        XCTAssertTrue(m.contains("trilium-img://image/N1") && m.contains("trilium-img://attachment/A2"), m)
+        // 外站图片（为知迁移残留的 wiznote-desktop 等）不属于 Trilium，原样保留
+        let external = #"<img src="http://wiznote-desktop/ks/a.png">"#
+        XCTAssertEqual(NoteHTML.rewriteImageSources(external), external)
+    }
+
     func testRewriteLeavesOtherHTMLAlone() {
         let html = "<p>没有图片</p><a href=\"api/notes/x\">链接</a>"
         XCTAssertEqual(NoteHTML.rewriteImageSources(html), html)

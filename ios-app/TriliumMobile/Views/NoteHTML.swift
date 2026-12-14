@@ -267,24 +267,41 @@ enum NoteHTML {
         return codeEnhance + html
     }
 
-    /// 正文里的图片改走本地协议 `trilium-img://image/<imageNoteId>`，由原生代取。
+    /// 正文里的图片改走本地协议，由原生代取：
+    ///   - `api/images/<noteId>/<file>`        → `trilium-img://image/<noteId>`（图片笔记）
+    ///   - `api/attachments/<id>/image/<file>` → `trilium-img://attachment/<id>`（附件内嵌图）
     ///
     /// 为什么不交给 WKWebView 自己按相对路径拿（v1.9.2 实测「正文图全裂」的真凶）：
-    ///   1. `api/images/...` 是**相对**地址，要靠 baseURL = 当前服务器地址。双端同步之后
+    ///   1. 这两种都是**相对**地址，要靠 baseURL = 当前服务器地址。双端同步之后
     ///      正文是本地镜像秒开的，页面常常在地址探测（主备互换）之前就渲染完了，
     ///      baseURL 指着不可达的那个地址 → 文字有（镜像来的），图片全裂；
-    ///   2. 网页子资源请求**不带 ETAPI token**，服务端一旦要求鉴权同样全裂；
+    ///   2. 网页子资源请求**不带 ETAPI token**，附件图片接口要鉴权，同样全裂；
     ///   3. 断网时不可能有图，哪怕镜像里早就存过。
     /// 改走原生之后：镜像里有就直接回，没有就用 ETAPI（带 token、用当前地址）拉一次并永久入镜像。
+    ///
+    /// ⚠️ 实测（2026-12-14，用户一篇从为知笔记导入的笔记）：用的地址是
+    ///    `api/attachments/<id>/image/...`，**不是** `api/images/...` —— 第一版只认 images，图照样裂。
     static func rewriteImageSources(_ html: String) -> String {
-        guard html.range(of: "api/images/", options: .caseInsensitive) != nil else { return html }
-        // src="api/images/<id>/<file>"、src="/api/images/..."、src="https://host/api/images/..."
-        // 三种写法都要吃掉，统一换成 trilium-img://image/<id>（只留 id，文件名由原生重新嗅探 MIME）
-        let pattern = "(?i)(src\\s*=\\s*[\"'])(?:https?://[^/\"']+)?/?(?:api/images/)([^/\"']+)[^\"']*([\"'])"
+        guard html.range(of: "api/images/", options: .caseInsensitive) != nil
+           || html.range(of: "api/attachments/", options: .caseInsensitive) != nil else { return html }
+        // 相对 / 根相对 / 带完整主机名 三种写法都要吃掉；只留 id，文件名由原生重新嗅探 MIME
+        let pattern = "(?i)(src\\s*=\\s*[\"'])(?:https?://[^\"']+?/)?/?(?:api/)(images|attachments)/([^/\"'?]+)[^\"']*([\"'])"
         guard let re = try? NSRegularExpression(pattern: pattern) else { return html }
-        let range = NSRange(location: 0, length: (html as NSString).length)
-        return re.stringByReplacingMatches(in: html, range: range,
-                                           withTemplate: "$1trilium-img://image/$2$3")
+        let ns = html as NSString
+        let matches = re.matches(in: html, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return html }
+        // 从后往前替换，前面匹配的区间不会被挪位
+        var out = html
+        for m in matches.reversed() {
+            let quote = ns.substring(with: m.range(at: 1))
+            let kind = ns.substring(with: m.range(at: 2)).lowercased()
+            let id = ns.substring(with: m.range(at: 3))
+            let end = ns.substring(with: m.range(at: 4))
+            let host = (kind == "attachments") ? NoteImageScheme.attachmentHost : NoteImageScheme.imageHost
+            let target = "\(quote)\(NoteImageScheme.name)://\(host)/\(id)\(end)"
+            if let r = Range(m.range, in: out) { out.replaceSubrange(r, with: target) }
+        }
+        return out
     }
 
     /// fontScale：阅读页字号缩放（1.0 = 17px 标准）
